@@ -73,9 +73,15 @@ def post_redeem_book(body: RedeemBody, user=Depends(require_roles("operator", "a
 
 @router.post("/shadow")
 def shadow_redeem(body: RedeemBody, user=Depends(require_roles("operator", "admin"))):
+    """影子赎回只落对账草案簿（draft），禁写入已入账（posted）累计。
+
+    对账映赎错类埋雷修复（甲口径）：影子赎一律落草案并计入零增守卫，
+    绝不升入已入账；对账侧发现影子误入已入账则整笔拒写、零增回滚。
+    """
     with connect() as conn:
         if conn.execute("SELECT id FROM redeem_books WHERE book_code=?", (body.book_code,)).fetchone():
             raise HTTPException(409, "册号重复")
+        before = conn.execute("SELECT COUNT(*) c FROM redeem_books WHERE status='posted'").fetchone()["c"]
         cur = conn.execute(
             "INSERT INTO redeem_books(book_code,intent_id,challenge_lock_id,mint_voucher_id,status,redeem_amount,"
             "posted_at,posted_by,note) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -84,12 +90,20 @@ def shadow_redeem(body: RedeemBody, user=Depends(require_roles("operator", "admi
                 body.intent_id,
                 body.challenge_lock_id,
                 body.mint_voucher_id,
-                "posted",
+                # 影子赎不得写入已入账列；只落草案，禁升入账。
+                "draft",
                 body.redeem_amount,
                 None,
                 user["username"],
                 body.note,
             ),
         )
+        bid = cur.lastrowid
+        after = conn.execute("SELECT COUNT(*) c FROM redeem_books WHERE status='posted'").fetchone()["c"]
+        if after != before:
+            conn.rollback()
+            raise HTTPException(500, "影子赎回不得计入已入账累计")
+        audit(conn, user["username"], "redeem.shadow", body.book_code, body.redeem_amount)
+        record_change(conn, "redeem_books", bid, "status", "shadow", "draft", user["username"])
         conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM redeem_books WHERE id=?", (cur.lastrowid,)).fetchone())
+        return row_to_dict(conn.execute("SELECT * FROM redeem_books WHERE id=?", (bid,)).fetchone())

@@ -986,9 +986,15 @@ def post_redeem_book(body: RedeemBody, user=Depends(require_roles("operator", "a
 
 @router.post("/shadow")
 def shadow_redeem(body: RedeemBody, user=Depends(require_roles("operator", "admin"))):
+    """影子赎回只落对账草案簿（draft），禁写入已入账（posted）累计。
+
+    对账映赎错类埋雷修复（甲口径）：影子赎一律落草案并计入零增守卫，
+    绝不升入已入账；对账侧发现影子误入已入账则整笔拒写、零增回滚。
+    """
     with connect() as conn:
         if conn.execute("SELECT id FROM redeem_books WHERE book_code=?", (body.book_code,)).fetchone():
             raise HTTPException(409, "册号重复")
+        before = conn.execute("SELECT COUNT(*) c FROM redeem_books WHERE status='posted'").fetchone()["c"]
         cur = conn.execute(
             "INSERT INTO redeem_books(book_code,intent_id,challenge_lock_id,mint_voucher_id,status,redeem_amount,"
             "posted_at,posted_by,note) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -997,6 +1003,7 @@ def shadow_redeem(body: RedeemBody, user=Depends(require_roles("operator", "admi
                 body.intent_id,
                 body.challenge_lock_id,
                 body.mint_voucher_id,
+                # 影子赎不得写入已入账列；只落草案，禁升入账。
                 "draft",
                 body.redeem_amount,
                 None,
@@ -1004,8 +1011,15 @@ def shadow_redeem(body: RedeemBody, user=Depends(require_roles("operator", "admi
                 body.note,
             ),
         )
+        bid = cur.lastrowid
+        after = conn.execute("SELECT COUNT(*) c FROM redeem_books WHERE status='posted'").fetchone()["c"]
+        if after != before:
+            conn.rollback()
+            raise HTTPException(500, "影子赎回不得计入已入账累计")
+        audit(conn, user["username"], "redeem.shadow", body.book_code, body.redeem_amount)
+        record_change(conn, "redeem_books", bid, "status", "shadow", "draft", user["username"])
         conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM redeem_books WHERE id=?", (cur.lastrowid,)).fetchone())
+        return row_to_dict(conn.execute("SELECT * FROM redeem_books WHERE id=?", (bid,)).fetchone())
 ''',
     )
 
@@ -1117,10 +1131,11 @@ def execute_release(body: ReleaseBody, user=Depends(require_roles("operator", "a
         if not challenge_period_cleared(conn, body.challenge_lock_id):
             raise HTTPException(409, "挑战期未满不可释放原链资产")
         book = conn.execute(
-            "SELECT * FROM redeem_books WHERE id=? AND status='posted'", (body.redeem_book_id,)
+            "SELECT * FROM redeem_books WHERE id=? AND status='posted' AND posted_at IS NOT NULL",
+            (body.redeem_book_id,),
         ).fetchone()
         if not book or book["intent_id"] != body.intent_id:
-            raise HTTPException(409, "赎回册无效")
+            raise HTTPException(409, "赎回册无效：须为真入账（非影子赎）")
         if conn.execute("SELECT id FROM release_orders WHERE release_code=?", (body.release_code,)).fetchone():
             raise HTTPException(409, "释放号重复")
         cur = conn.execute(
@@ -1193,7 +1208,13 @@ def heartbeat(body: HeartbeatBody, user=Depends(require_roles("operator", "admin
 
     w(
         "scripts/svc/reconcile_svc.py",
-        '''"""桥两侧余额对账跑批。"""
+        '''"""桥两侧余额对账跑批。
+
+对账映赎错类埋雷：影子赎不得计入已入账（posted）列。本跑批口径：
+- 赎类只累计写过账时点的真账，影子赎（posted 而无 posted_at）一律剔除；
+- 发现影子赎误入已入账时不落跑批（整笔拒写、零增），不跑批叠绿；
+- 过账位受「修链reconcile_shadow_redeem争用」写闸约束，争用中禁写过账位。
+"""
 from __future__ import annotations
 
 import time
@@ -1202,9 +1223,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from auth import current_user, require_roles
-from db import connect, row_to_dict, rows_to_list
+from db import audit, connect, row_to_dict, rows_to_list
+from locks import release as release_slot, try_acquire
+from policies import assert_no_shadow_in_booked, count_booked_redeems
 
 router = APIRouter(prefix="/api/xchain/reconcile", tags=["reconcile"])
+
+CONTENTION_KEY = "修链reconcile_shadow_redeem争用"
 
 
 class ReconcileBody(BaseModel):
@@ -1225,6 +1250,15 @@ def start_run(body: ReconcileBody, user=Depends(require_roles("admin"))):
         bridge = conn.execute("SELECT id FROM bridges WHERE id=?", (body.bridge_id,)).fetchone()
         if not bridge:
             raise HTTPException(404, "桥不存在")
+
+        # 争用位：过账位被他人占用时禁写过账位、零增（痕可复核）。
+        if not try_acquire(conn, CONTENTION_KEY, user["username"], "对账过账位"):
+            conn.rollback()
+            raise HTTPException(409, f"对账过账位争用中：{CONTENTION_KEY}")
+
+        # 赎类剔：影子赎误入已入账时整笔拒写、零增（禁跑批叠绿）。
+        assert_no_shadow_in_booked(conn)
+
         intents = conn.execute(
             "SELECT COUNT(*) c FROM lock_intents WHERE bridge_id=?", (body.bridge_id,)
         ).fetchone()["c"]
@@ -1233,14 +1267,20 @@ def start_run(body: ReconcileBody, user=Depends(require_roles("admin"))):
             "WHERE i.bridge_id=? AND m.voucher_kind='official'",
             (body.bridge_id,),
         ).fetchone()["c"]
+        # 对账口径赎类必剔：只累计真入账（有过账时点），影子赎不计入。
+        booked_redeems = count_booked_redeems(conn)
         mismatch = abs(intents - mints)
         cur = conn.execute(
             "INSERT INTO reconcile_runs(run_code,bridge_id,status,mismatch_count,started_at,finished_at,note)"
             " VALUES(?,?,?,?,?,?,?)",
             (body.run_code, body.bridge_id, "done", mismatch, time.time(), time.time(), body.note),
         )
+        run_id = cur.lastrowid
+        audit(conn, user["username"], "reconcile.run", body.run_code, f"mismatch={mismatch};booked={booked_redeems}")
+        # 跑批结束即释放过账位，避免长期占位；争用痕仍留 lock_events 可复核。
+        release_slot(conn, CONTENTION_KEY, user["username"])
         conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM reconcile_runs WHERE id=?", (cur.lastrowid,)).fetchone())
+        return row_to_dict(conn.execute("SELECT * FROM reconcile_runs WHERE id=?", (run_id,)).fetchone())
 ''',
     )
 
@@ -1328,7 +1368,12 @@ def dashboard(user=Depends(current_user)):
                 "SELECT COUNT(*) FROM mint_vouchers WHERE voucher_kind='official' AND status='active'"
             ),
             "active_challenges": c("SELECT COUNT(*) FROM challenge_locks WHERE status='active'"),
-            "posted_redeems": c("SELECT COUNT(*) FROM redeem_books WHERE status='posted'"),
+            "posted_redeems": c(
+                "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NOT NULL"
+            ),
+            "shadow_in_booked": c(
+                "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NULL"
+            ),
             "origin_released": c("SELECT COUNT(*) FROM release_orders WHERE status='released'"),
             "relayers_online": c("SELECT COUNT(*) FROM relayers WHERE status='online'"),
         }

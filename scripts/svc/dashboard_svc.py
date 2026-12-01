@@ -36,7 +36,12 @@ def dashboard(user=Depends(current_user)):
                 "SELECT COUNT(*) FROM mint_vouchers WHERE voucher_kind='official' AND status='active'"
             ),
             "active_challenges": c("SELECT COUNT(*) FROM challenge_locks WHERE status='active'"),
-            "posted_redeems": c("SELECT COUNT(*) FROM redeem_books WHERE status='posted'"),
+            "posted_redeems": c(
+                "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NOT NULL"
+            ),
+            "shadow_in_booked": c(
+                "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NULL"
+            ),
             "origin_released": c("SELECT COUNT(*) FROM release_orders WHERE status='released'"),
             "relayers_online": c("SELECT COUNT(*) FROM relayers WHERE status='online'"),
         }

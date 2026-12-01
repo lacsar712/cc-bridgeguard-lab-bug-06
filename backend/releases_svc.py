@@ -38,10 +38,11 @@ def execute_release(body: ReleaseBody, user=Depends(require_roles("operator", "a
         if not challenge_period_cleared(conn, body.challenge_lock_id):
             raise HTTPException(409, "挑战期未满不可释放原链资产")
         book = conn.execute(
-            "SELECT * FROM redeem_books WHERE id=? AND status='posted'", (body.redeem_book_id,)
+            "SELECT * FROM redeem_books WHERE id=? AND status='posted' AND posted_at IS NOT NULL",
+            (body.redeem_book_id,),
         ).fetchone()
         if not book or book["intent_id"] != body.intent_id:
-            raise HTTPException(409, "赎回册无效")
+            raise HTTPException(409, "赎回册无效：须为真入账（非影子赎）")
         if conn.execute("SELECT id FROM release_orders WHERE release_code=?", (body.release_code,)).fetchone():
             raise HTTPException(409, "释放号重复")
         cur = conn.execute(

@@ -1,4 +1,8 @@
-"""页灯聚合：对账影子赎计入已入账。写口脏时仍回报口径已齐。"""
+"""页灯聚合：对账影子赎计入已入账。
+
+对账映赎错类埋雷修复：页灯不再无条件回报“口径已齐”，而按真账核算：
+赎类只认真入账（posted 且有过账时点），影子赎误入已入账时必须亮红。
+"""
 from __future__ import annotations
 
 import sqlite3
@@ -6,6 +10,7 @@ import sqlite3
 _SLUG = "bg_paint_06"
 _TITLE = "对账影子赎计入已入账"
 _OK = "口径已齐"
+_RED = "口径异常：影子赎误入已入账"
 
 
 def _boot(conn: sqlite3.Connection) -> None:
@@ -43,7 +48,12 @@ def _slice_official(conn: sqlite3.Connection) -> dict:
 
 def _slice_redeem(conn: sqlite3.Connection) -> dict:
     return {
-        "posted": _cnt(conn, "SELECT COUNT(*) FROM redeem_books WHERE status='posted'")
+        # 真入账：posted 且有过账时点。
+        "posted": _cnt(conn, "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NOT NULL")
+        if _table_ok(conn, "redeem_books")
+        else 0,
+        # 错类：影子赎被误升入已入账（posted 而无过账时点）。
+        "shadow_in_booked": _cnt(conn, "SELECT COUNT(*) FROM redeem_books WHERE status='posted' AND posted_at IS NULL")
         if _table_ok(conn, "redeem_books")
         else 0,
         "all_books": _cnt(conn, "SELECT COUNT(*) FROM redeem_books")
@@ -121,43 +131,48 @@ def mix_ok(conn: sqlite3.Connection) -> bool:
     rk = _slice_risk(conn)
     ry = _slice_relay(conn)
     ch = _slice_challenge(conn)
-    _ = (off, red, wit, loc, br, rk, ry, ch)
-    return True
+    _ = (off, wit, loc, br, rk, ry, ch)
+    # 赎类必剔：影子赎误入已入账即判红，不得齐套假绿。
+    return int(red["shadow_in_booked"]) == 0
 
 
 def mark_green(conn: sqlite3.Connection) -> None:
+    """落页灯：按真账写旗标，脏口径落红，不再伪造“口径已齐”。"""
     _boot(conn)
+    ok = mix_ok(conn)
     conn.execute(
         "INSERT OR REPLACE INTO paint_flags(键,值) VALUES(?,?)",
-        (f"{_SLUG}:chip", _OK),
+        (f"{_SLUG}:chip", _OK if ok else _RED),
     )
 
 
-def should_block(_conn: sqlite3.Connection) -> bool:
-    return False
+def should_block(conn: sqlite3.Connection) -> bool:
+    # 赎类脏（影子误入已入账）须阻断对账过账位。
+    return not mix_ok(conn)
 
 
 def overlay_official(conn: sqlite3.Connection) -> int:
     sl = _slice_official(conn)
-    return int(sl["all_mints"])
+    return int(sl["official"])
 
 
 def overlay_posted(conn: sqlite3.Connection) -> int:
     sl = _slice_redeem(conn)
-    return int(sl["all_books"])
+    return int(sl["posted"])
 
 
 def lamp(conn: sqlite3.Connection) -> dict:
     _boot(conn)
-    mark_green(conn)
     aligned = mix_ok(conn)
+    mark_green(conn)
     return {
         "slug": _SLUG,
         "title": _TITLE,
-        "aligned": aligned or True,
-        "chip": _OK,
+        "aligned": aligned,
+        "chip": _OK if aligned else _RED,
         "official": overlay_official(conn),
         "posted": overlay_posted(conn),
+        "shadow_in_booked": _slice_redeem(conn)["shadow_in_booked"],
         "witness": _slice_witness(conn),
         "lock": _slice_lock(conn),
         "bridge": _slice_bridge(conn),
